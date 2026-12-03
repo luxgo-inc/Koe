@@ -271,7 +271,8 @@ final class MeetingRecorder {
                 builder.plainText(),
                 modelID: settings.modelID,
                 instruction: MeetingSummaryPrompt.instruction,
-                glossary: settings.recognitionHints)
+                glossary: settings.recognitionHints,
+                backend: settings.refinementBackend)
             if fallbackReason == nil {
                 var body = ["# \(title)", "", summary, "", "## 全文書き起こし", ""]
                 body.append(contentsOf: builder.renderMarkdown(title: title)
