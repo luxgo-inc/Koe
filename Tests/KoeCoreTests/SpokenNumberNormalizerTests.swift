@@ -14,6 +14,8 @@ import Testing
         ("二十6", "26"),
         ("100二十六", "126"),
         ("2十三個", "23個"),
+        ("2十です", "20です"),
+        ("300五十円", "350円"),
     ])
     func 算用数字と漢数字が混ざった数を戻す(input: String, expected: String) {
         #expect(SpokenNumberNormalizer.normalize(input) == expected)
@@ -39,6 +41,9 @@ import Testing
         "51002十",
         "100十数個",
         "2十万円",
+        "100二十 6万円",
+        "１００二十6",
+        "第2十字軍",
         "数字のない文章です。",
     ])
     func 崩れと言い切れない表記は変えない(input: String) {

@@ -8,8 +8,17 @@ import Foundation
 /// 算用数字だけの表記には触らない。
 public enum SpokenNumberNormalizer {
     // 1: 百の位（100〜900）  2: 十の位の数字  3: 一の位（算用数字は前に空白が入ることがある）
+    // 一の位は所有的（?+）にして、後ろが「万」などで弾かれたときに「6万円」の手前で
+    // 切り直して数の前半だけを変換することがないようにする。
     private static let pattern = try! NSRegularExpression(
-        pattern: "(?<![0-9一二三四五六七八九十百千万])([1-9]00)?([二三四五六七八九2-9])?十( ?[1-9]|[一二三四五六七八九])?(?![0-9一二三四五六七八九十百千万数])")
+        pattern: "(?<![\\p{Nd}一二三四五六七八九十百千万])([1-9]00)?([二三四五六七八九2-9])?十( ?[1-9]|[一二三四五六七八九])?+(?![\\p{Nd}一二三四五六七八九十百千万数])")
+
+    /// 「十」で終わる数の直後に来てよい漢字（助数詞）。これ以外の漢字が続くときは
+    /// 「十字軍」「十分」のような語の一部とみなして触らない。
+    private static let counters: Set<Character> = [
+        "代", "個", "人", "日", "分", "秒", "時", "件", "円", "回", "本", "年", "月", "歳", "才",
+        "番", "位", "点", "枚", "台", "名", "社", "案", "度", "倍", "割", "歩", "階", "話", "章",
+    ]
 
     private static let kanjiDigits: [Character: Int] = [
         "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
@@ -27,6 +36,7 @@ public enum SpokenNumberNormalizer {
             let hundreds = group(1)
             let tens = group(2)
             let ones = group(3)
+            if ones == nil, !canEndWithTens(source, at: match.range.location + match.range.length) { continue }
             guard let value = value(hundreds: hundreds, tens: tens, ones: ones) else { continue }
             result += source.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
             result += String(value)
@@ -34,6 +44,15 @@ public enum SpokenNumberNormalizer {
         }
         result += source.substring(from: cursor)
         return result
+    }
+
+    /// 「十」で終わる一致の直後が、数の続きとして自然か（文末・かな・記号・助数詞）。
+    private static func canEndWithTens(_ source: NSString, at index: Int) -> Bool {
+        guard index < source.length else { return true }
+        let range = source.rangeOfComposedCharacterSequence(at: index)
+        guard let next = source.substring(with: range).first else { return true }
+        let isKanji = next.unicodeScalars.contains { $0.properties.isIdeographic }
+        return !isKanji || counters.contains(next)
     }
 
     /// 崩れた数字と判断できるときだけ値を返す。
