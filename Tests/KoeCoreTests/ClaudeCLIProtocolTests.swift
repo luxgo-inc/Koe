@@ -14,6 +14,7 @@ import Testing
         #expect(pair(args, "--output-format") == "stream-json")
         #expect(args.contains("--no-session-persistence"))
         #expect(args.contains("--strict-mcp-config"))
+        #expect(args.contains("--safe-mode"))
     }
 
     @Test func 入力は改行を含まないJSON1行になる() throws {

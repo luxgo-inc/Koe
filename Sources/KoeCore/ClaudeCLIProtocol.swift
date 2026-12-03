@@ -4,7 +4,8 @@ import Foundation
 /// 使うための、引数・入力行・出力行の組み立てと解釈。プロセスの起動は KoeKit 側が行う。
 public enum ClaudeCLIProtocol {
     /// 常駐プロセスの起動引数。
-    /// - ツールと MCP を外し、設定ファイル（CLAUDE.md・フック・プラグイン）を読ませない:
+    /// - ツールと MCP を外し、設定ファイルと利用者のカスタマイズ（CLAUDE.md・フック・
+    ///   プラグイン等）を読ませない:
     ///   整形には不要で、起動が遅くなり、利用者の作業用の指示が整形結果に混ざるため。
     /// - セッションは保存しない: 書き起こしを CLI の履歴に残さないため。
     public static func arguments(systemPrompt: String, model: String) -> [String] {
@@ -18,6 +19,7 @@ public enum ClaudeCLIProtocol {
             "--tools", "",
             "--strict-mcp-config",
             "--setting-sources", "",
+            "--safe-mode",
             "--no-session-persistence",
         ]
     }

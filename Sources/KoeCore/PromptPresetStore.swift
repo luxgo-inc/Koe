@@ -20,6 +20,8 @@ public struct PromptPresetStore: Sendable {
         presets.first { $0.id == selectedID } ?? presets[0]
     }
 
+    /// 保存済みのプリセットのうち、以前の既定プロンプトのままのものは現在の既定に置き換える
+    /// （編集済みのものは変えない）。
     /// ファイルが無い初回はデフォルト1件を生成。旧 refinementInstruction のカスタム値が
     /// あれば「カスタム」プリセットとして取り込み選択する（マイグレーション）。
     public static func load(
@@ -30,6 +32,15 @@ public struct PromptPresetStore: Sendable {
         if let data = try? Data(contentsOf: url),
            let presets = try? JSONDecoder().decode([PromptPreset].self, from: data),
            !presets.isEmpty {
+            // 既定のプロンプトを編集せずに使っているプリセットは、いまの既定へ追従させる
+            let presets = presets.map { preset -> PromptPreset in
+                guard RefinementPromptBuilder.previousDefaultInstructions.contains(preset.instruction) else {
+                    return preset
+                }
+                var updated = preset
+                updated.instruction = RefinementPromptBuilder.defaultInstruction
+                return updated
+            }
             let selected = storedSelectedID.flatMap(UUID.init(uuidString:)) ?? presets[0].id
             let valid = presets.contains { $0.id == selected } ? selected : presets[0].id
             return PromptPresetStore(presets: presets, selectedID: valid)

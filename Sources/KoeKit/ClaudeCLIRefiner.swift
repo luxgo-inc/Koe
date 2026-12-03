@@ -134,10 +134,10 @@ public actor ClaudeCLIRefiner {
                     await self?.sendFailed(requestID, error: error)
                 }
             }
-        } catch let failure as Failure {
-            finish(.failure(failure))
         } catch {
-            finish(.failure(.unavailable))
+            // 準備の間にこの依頼が終わり、別の依頼が始まっていることがある。自分の依頼だけを畳む
+            guard pending?.id == requestID else { return }
+            finish(.failure((error as? Failure) ?? .unavailable))
         }
     }
 
@@ -194,7 +194,9 @@ public actor ClaudeCLIRefiner {
     }
 
     private static func isSubscriptionLogin(_ executable: URL) -> Bool {
-        run(executable, arguments: ["auth", "status"], environment: environment(for: executable))
+        // 実際に整形へ使うプロセスと同じ環境・作業ディレクトリで確かめる
+        run(executable, arguments: ["auth", "status"], environment: environment(for: executable),
+            directory: workingDirectory())
             .map(ClaudeCLIProtocol.isSubscriptionLogin(authStatus:)) ?? false
     }
 
@@ -302,21 +304,23 @@ public actor ClaudeCLIRefiner {
         if let found = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) {
             return found
         }
-        guard let path = askLoginShell(interactive: false) ?? askLoginShell(interactive: true),
-              FileManager.default.isExecutableFile(atPath: path) else { return nil }
-        // バージョン管理ツールがシェルごとに作る一時的なリンク（シェルを閉じると消える）を
-        // 掴まないよう、ディレクトリは実体へ解決する。ファイル名は解決しない
-        // （Node 製の CLI は同じディレクトリの node を使うため、bin の場所を保つ）。
-        let url = URL(fileURLWithPath: path)
-        let directory = url.deletingLastPathComponent().resolvingSymlinksInPath()
-        return directory.appendingPathComponent(url.lastPathComponent)
+        guard let directory = askLoginShell(interactive: false) ?? askLoginShell(interactive: true) else {
+            return nil
+        }
+        let found = URL(fileURLWithPath: directory, isDirectory: true).appendingPathComponent("claude")
+        return FileManager.default.isExecutableFile(atPath: found.path) ? found : nil
     }
 
     /// interactive: 対話シェル用の設定（.zshrc など）でだけ PATH を足している環境向け。
     /// ログインシェルで見つからなかったときに試す。
     private static func askLoginShell(interactive: Bool) -> String? {
         let shell = getpwuid(getuid()).flatMap { $0.pointee.pw_shell }.map { String(cString: $0) } ?? "/bin/zsh"
-        let arguments = (interactive ? ["-l", "-i"] : ["-l"]) + ["-c", "command -v claude"]
+        // バージョン管理ツールがシェルごとに作る一時的なリンク（シェルを閉じると消える）を
+        // 掴まないよう、claude のあるディレクトリをシェルの中で実体へ解決して受け取る。
+        // ファイル名までは解決しない（Node 製の CLI は同じディレクトリの node を使うため、
+        // bin の場所を保つ）。
+        let command = #"cd "$(dirname "$(command -v claude)")" && pwd -P"#
+        let arguments = (interactive ? ["-l", "-i"] : ["-l"]) + ["-c", command]
         let output = run(URL(fileURLWithPath: shell), arguments: arguments, environment: nil)
         return output.flatMap { String(data: $0, encoding: .utf8) }?
             .split(whereSeparator: \.isNewline)
@@ -326,10 +330,13 @@ public actor ClaudeCLIRefiner {
 
     /// 短いコマンドを実行して標準出力を返す。5 秒で終わらなければ止めて nil
     /// （シェルの設定や CLI が固まっても待ち続けない）。
-    private static func run(_ executable: URL, arguments: [String], environment: [String: String]?) -> Data? {
+    private static func run(
+        _ executable: URL, arguments: [String], environment: [String: String]?, directory: URL? = nil
+    ) -> Data? {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
+        if let directory { process.currentDirectoryURL = directory }
         if let environment { process.environment = environment }
         let output = Pipe()
         process.standardOutput = output
