@@ -4,6 +4,7 @@ import Foundation
 import KoeCore
 import KoeKit
 import KoeObjC
+import Synchronization
 
 /// ローカル専用のクラッシュ記録（外部送信なし）。保存先は ~/Library/Logs/Koe/crashes/。
 ///
@@ -159,6 +160,7 @@ enum CrashReporter {
     private static func installSignalHandlers() {
         let path = directory.appendingPathComponent("signal-\(timestamp())-pid\(getpid()).log").path
         signalLogPath = strdup(path)
+        _ = signalHandled.load(ordering: .relaxed)  // ハンドラ内で初回初期化が走らないよう先に触る
         frameBuffer = .allocate(capacity: Int(maxFrames))
         for sig in fatalSignals {
             var action = sigaction()
@@ -172,9 +174,19 @@ enum CrashReporter {
         }
     }
 
-    /// async-signal-safe な呼び出し（open / write / backtrace_symbols_fd / raise）だけで書く。
+    /// 最初の1回だけ記録するための印。2026-11-26 に、落ちた後もハンドラが繰り返し呼ばれ
+    /// （複数スレッドから同時に入り、互いの出力が混ざっていた）、50分で 28GB の
+    /// signal-*.log を書き続けた。記録は1回きりにし、以後は既定動作で確実に終わらせる。
+    private static let signalHandled = Atomic<Bool>(false)
+
+    /// async-signal-safe な呼び出し（open / write / backtrace_symbols_fd / signal / raise）だけで書く。
     private static func handleSignal(_ sig: Int32) {
-        if let path = signalLogPath, let frames = frameBuffer {
+        // どのスレッドから何度入っても、以後は既定動作（終了＋ .ips 出力）になるよう全部戻す
+        // （static な配列はハンドラ内での初回初期化を避けるため使わず、定数で並べる）
+        signal(SIGSEGV, SIG_DFL); signal(SIGBUS, SIG_DFL); signal(SIGILL, SIG_DFL)
+        signal(SIGFPE, SIG_DFL); signal(SIGTRAP, SIG_DFL); signal(SIGABRT, SIG_DFL)
+        let first = !signalHandled.exchange(true, ordering: .sequentiallyConsistent)
+        if first, let path = signalLogPath, let frames = frameBuffer {
             let fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
             if fd >= 0 {
                 writeRaw(fd, "Koe fatal signal ")
@@ -185,6 +197,12 @@ enum CrashReporter {
                 close(fd)
             }
         }
+        // ハンドラ実行中は sig がブロックされているので外してから再送出する。
+        // 戻ってきた場合も、落ちた命令が再実行されて既定動作で終わる。
+        var set = sigset_t()
+        sigemptyset(&set)
+        sigaddset(&set, sig)
+        pthread_sigmask(SIG_UNBLOCK, &set, nil)
         raise(sig)
     }
 

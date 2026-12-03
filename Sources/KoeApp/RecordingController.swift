@@ -165,7 +165,7 @@ final class RecordingController {
         recorder.setPreferredInputDevice(uid: settings.inputDeviceUID)
         engine.setContextualStrings(settings.recognitionHints)
         if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
-            recorder.prewarm()
+            recorder.prewarmInBackground()
         }
         // デフォルト入力デバイスの常時監視。engine 完全停止中のアイドル時にデバイスが替わると、
         // engine が古いデバイス構成を抱えたまま次の start() 直後に構成変更が飛び、
@@ -232,7 +232,7 @@ final class RecordingController {
             KoeLog.info("入力デバイス構成の変更（アイドル中）: 使用予定=\(self.recorder.inputDeviceName ?? "不明")")
             guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
             if self.idlePrewarmLimiter.allow(at: ProcessInfo.processInfo.systemUptime) {
-                self.recorder.prewarm()
+                self.recorder.prewarmInBackground()
             } else {
                 KoeLog.info("入力デバイスの変更が続いているため予熱を見送る（次の録音開始時に作り直す）")
             }
@@ -247,7 +247,7 @@ final class RecordingController {
         preferredDeviceMissingNotified = false
         KoeLog.info("入力マイク設定: \(uid ?? "システムのデフォルト")")
         if !isRecording, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
-            recorder.prewarm()
+            recorder.prewarmInBackground()
         }
     }
 
@@ -717,7 +717,7 @@ final class RecordingController {
             self.recorder.stop()
             // 完全停止後も、次回の start() が速いようにリソースだけ確保し直しておく
             // （IO は開始しないのでマイクインジケータは消灯したまま）。
-            self.recorder.prewarm()
+            self.recorder.prewarmInBackground()
             self.keepAliveTask = nil
         }
     }
