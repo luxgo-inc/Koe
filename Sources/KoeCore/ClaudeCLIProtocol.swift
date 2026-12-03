@@ -31,6 +31,15 @@ public enum ClaudeCLIProtocol {
         return try JSONSerialization.data(withJSONObject: object)
     }
 
+    /// `claude auth status` の出力（JSON）から、サブスクリプションでログインしているかを判定する。
+    /// API 課金のログイン・別の提供元（Bedrock 等）・未ログイン・読めない出力は false。
+    public static func isSubscriptionLogin(authStatus: Data) -> Bool {
+        guard let object = try? JSONSerialization.jsonObject(with: authStatus) as? [String: Any] else { return false }
+        return object["loggedIn"] as? Bool == true
+            && object["authMethod"] as? String == "claude.ai"
+            && object["apiProvider"] as? String == "firstParty"
+    }
+
     public enum Event: Equatable, Sendable {
         /// 1 回分の応答が終わった。isError なら text はエラーの説明。
         case result(text: String, isError: Bool)

@@ -734,7 +734,8 @@ final class RecordingController {
         case .claudeCLI:
             let systemPrompt = RefinementPromptBuilder.systemPrompt(
                 instruction: loadPresetStore().selected.instruction, glossary: settings.recognitionHints)
-            Task { await ClaudeCLIRefiner.shared.prewarm(systemPrompt: systemPrompt, model: AppSettings.claudeCLIModel) }
+            let model = settings.claudeCLIModel
+            Task { await ClaudeCLIRefiner.shared.prewarm(systemPrompt: systemPrompt, model: model) }
         }
     }
 

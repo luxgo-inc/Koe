@@ -45,6 +45,18 @@ import Testing
         #expect(ClaudeCLIProtocol.parseEvent(line: "") == nil)
     }
 
+    @Test func サブスクリプションのログインだけを通す() {
+        func status(_ json: String) -> Bool {
+            ClaudeCLIProtocol.isSubscriptionLogin(authStatus: Data(json.utf8))
+        }
+        #expect(status(#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}"#))
+        #expect(!status(#"{"loggedIn":true,"authMethod":"console","apiProvider":"firstParty"}"#))
+        #expect(!status(#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"bedrock"}"#))
+        #expect(!status(#"{"loggedIn":false}"#))
+        #expect(!status("Not logged in"))
+        #expect(!status(""))
+    }
+
     private func pair(_ args: [String], _ flag: String) -> String? {
         guard let index = args.firstIndex(of: flag), index + 1 < args.count else { return nil }
         return args[index + 1]
@@ -76,5 +88,10 @@ import Testing
         #expect(AppSettings(defaults: defaults).refinementBackend == .claudeCLI)
         defaults.set("unknown", forKey: "refinementBackend")
         #expect(settings.refinementBackend == .api)
+        #expect(settings.claudeCLIModel == "haiku")
+        settings.claudeCLIModel = " sonnet "
+        #expect(settings.claudeCLIModel == "sonnet")
+        settings.claudeCLIModel = ""
+        #expect(settings.claudeCLIModel == "haiku")
     }
 }

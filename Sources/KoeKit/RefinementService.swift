@@ -84,7 +84,7 @@ public struct RefinementService: Sendable {
         let result = await ClaudeCLIRefiner.shared.refine(
             systemPrompt: RefinementPromptBuilder.systemPrompt(instruction: instruction, glossary: glossary),
             userMessage: RefinementPromptBuilder.buildUserMessage(transcript: transcript),
-            model: AppSettings.claudeCLIModel,
+            model: AppSettings().claudeCLIModel,
             timeout: max(timeout, Self.minimumCLITimeout))
         switch result {
         case .success(let text):

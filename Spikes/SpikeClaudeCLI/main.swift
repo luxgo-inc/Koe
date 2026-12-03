@@ -9,7 +9,7 @@ let system = RefinementPromptBuilder.systemPrompt(
     instruction: RefinementPromptBuilder.defaultInstruction, glossary: AppSettings.defaultRecognitionHints)
 let clock = ContinuousClock()
 
-await ClaudeCLIRefiner.shared.prewarm(systemPrompt: system, model: AppSettings.claudeCLIModel)
+await ClaudeCLIRefiner.shared.prewarm(systemPrompt: system, model: AppSettings().claudeCLIModel)
 try await Task.sleep(for: .seconds(wait))
 
 var index = 0

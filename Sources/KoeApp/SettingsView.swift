@@ -8,6 +8,7 @@ struct SettingsView: View {
     @Bindable var controller: RecordingController
     @State private var apiKey: String = KeychainStore.loadAPIKey() ?? ""
     @State private var modelID: String = AppSettings().modelID
+    @State private var claudeCLIModel: String = AppSettings().claudeCLIModel
     @State private var refinementBackend: AppSettings.RefinementBackend = AppSettings().refinementBackend
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var rules: [EditableRule] = ReplacementDictionary
@@ -201,6 +202,11 @@ struct SettingsView: View {
                             controller.settings.modelID = modelID
                         }
                 case .claudeCLI:
+                    TextField("モデル（haiku / sonnet など）", text: $claudeCLIModel)
+                        .onSubmit {
+                            controller.settings.claudeCLIModel = claudeCLIModel
+                            controller.prewarmRefinement()
+                        }
                     Text("このMacにインストール済みでログイン済みの claude コマンドを使います。API キーは使いません。Koe の起動中は claude のプロセスが1つ常駐します。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
