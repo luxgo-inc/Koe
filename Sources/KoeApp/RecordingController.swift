@@ -610,7 +610,9 @@ final class RecordingController {
             }
             let full = (carriedTranscript + text)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let replaced = ReplacementDictionary.load(from: Self.replacementsURL).apply(to: full)
+            // 置換辞書を先に当てる（生の認識結果に対して登録されたルールを優先するため）
+            let replaced = SpokenNumberNormalizer.normalize(
+                ReplacementDictionary.load(from: Self.replacementsURL).apply(to: full))
             if replaced.isEmpty {
                 dispatch(.failure)  // 空結果 → 静かにキャンセル
             } else {
