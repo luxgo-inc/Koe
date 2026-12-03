@@ -1,0 +1,61 @@
+import Foundation
+
+/// 音声認識が崩した数字を算用数字へ戻す。
+///
+/// オンデバイスの日本語モデルは「百二十六」を「100二十6」「1002十 6」のように、
+/// 算用数字と漢数字を混ぜて返すことがある（雑音のない音声でも起きる）。
+/// 混ざり方が決まっているものだけを直し、漢数字だけの表記（「二十」「三百二十」）や
+/// 算用数字だけの表記には触らない。
+public enum SpokenNumberNormalizer {
+    // 1: 百の位（100〜900）  2: 十の位の数字  3: 一の位（前に空白が入ることがある）
+    private static let pattern = try! NSRegularExpression(
+        pattern: "(?<![0-9一二三四五六七八九十百千万])([1-9]00)?([二三四五六七八九2-9])?十( ?[1-9])?(?![0-9十百千万数])")
+
+    private static let kanjiDigits: [Character: Int] = [
+        "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+    ]
+
+    public static func normalize(_ text: String) -> String {
+        let source = text as NSString
+        var result = ""
+        var cursor = 0
+        for match in pattern.matches(in: text, range: NSRange(location: 0, length: source.length)) {
+            func group(_ index: Int) -> String? {
+                let range = match.range(at: index)
+                return range.location == NSNotFound ? nil : source.substring(with: range)
+            }
+            let hundreds = group(1)
+            let tens = group(2)
+            let ones = group(3)
+            guard let value = value(hundreds: hundreds, tens: tens, ones: ones) else { continue }
+            result += source.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+            result += String(value)
+            cursor = match.range.location + match.range.length
+        }
+        result += source.substring(from: cursor)
+        return result
+    }
+
+    /// 崩れた数字と判断できるときだけ値を返す。
+    private static func value(hundreds: String?, tens: String?, ones: String?) -> Int? {
+        let tensIsArabic = tens?.first?.isASCII ?? false
+        let onesHasSpace = ones?.hasPrefix(" ") ?? false
+        if hundreds == nil {
+            // 「十6」のように十の位の数字が無いものは、別の語の一部かもしれないので触らない
+            guard tens != nil else { return nil }
+            if !tensIsArabic {
+                // 「二十」「二十 6個」は普通の表記。「二十6」だけを崩れとみなす
+                guard ones != nil, !onesHasSpace else { return nil }
+            }
+        }
+        let tensDigit: Int
+        if let character = tens?.first {
+            guard let digit = kanjiDigits[character] ?? character.wholeNumberValue else { return nil }
+            tensDigit = digit
+        } else {
+            tensDigit = 1
+        }
+        let onesDigit = ones?.last?.wholeNumberValue ?? 0
+        return (hundreds.flatMap(Int.init) ?? 0) + tensDigit * 10 + onesDigit
+    }
+}
