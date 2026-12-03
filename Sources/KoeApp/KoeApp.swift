@@ -98,7 +98,10 @@ struct PopoverContent: View {
                 Spacer()
                 Toggle("AI整形", isOn: Binding(
                     get: { controller.settings.aiRefinementEnabled },
-                    set: { controller.settings.aiRefinementEnabled = $0 }))
+                    set: {
+                        controller.settings.aiRefinementEnabled = $0
+                        controller.prewarmRefinement()
+                    }))
                     .toggleStyle(.switch)
                     .controlSize(.small)
             }

@@ -725,11 +725,16 @@ final class RecordingController {
 
     /// AI整形の待ち時間を縮める準備。API なら接続を張っておき、Claude Code の CLI なら
     /// プロセスを起動しておく（起動に数秒かかるため、整形の依頼より前に済ませる）。
-    /// 起動時・録音開始時・設定変更時に呼ぶ。
+    /// 起動時・録音開始時・設定変更時に呼ぶ。CLI を使わない設定になっていたら、
+    /// 待機中のプロセスを止める。
     func prewarmRefinement() {
-        guard settings.aiRefinementEnabled else { return }
+        guard settings.aiRefinementEnabled else {
+            Task { await ClaudeCLIRefiner.shared.shutdown() }
+            return
+        }
         switch settings.refinementBackend {
         case .api:
+            Task { await ClaudeCLIRefiner.shared.shutdown() }
             RefinementService.preconnect()
         case .claudeCLI:
             let systemPrompt = RefinementPromptBuilder.systemPrompt(

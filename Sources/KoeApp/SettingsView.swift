@@ -187,9 +187,6 @@ struct SettingsView: View {
                 }
                 .onChange(of: refinementBackend) { _, newValue in
                     controller.settings.refinementBackend = newValue
-                    if newValue == .api {
-                        Task { await ClaudeCLIRefiner.shared.shutdown() }
-                    }
                     controller.prewarmRefinement()
                 }
                 switch refinementBackend {

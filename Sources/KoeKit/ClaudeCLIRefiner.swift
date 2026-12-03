@@ -69,15 +69,22 @@ public actor ClaudeCLIRefiner {
     /// 次の依頼が起動を待たずに済むよう、プロセスを用意しておく。
     public func prewarm(systemPrompt: String, model: String) async {
         stopped = false
-        guard case .success(let executable) = await resolveExecutable() else { return }
-        // 依頼の途中でプロセスを差し替えない。探している間に止められていたら起動しない
-        guard pending == nil, !stopped else { return }
-        _ = try? ensureSession(executable: executable, systemPrompt: systemPrompt, model: model)
+        await warm(systemPrompt: systemPrompt, model: model)
+    }
+
+    private func warm(systemPrompt: String, model: String) async {
+        // 依頼の途中でプロセスを差し替えない
+        guard pending == nil else { return }
+        _ = try? await prepareSession(systemPrompt: systemPrompt, model: model) { [self] in
+            pending == nil && !stopped
+        }
     }
 
     /// 起動中のプロセスを止める（経路を API に戻したとき用）。
+    /// 進行中の依頼があれば失敗として返す（呼び出し側は原文にフォールバックする）。
     public func shutdown() {
         stopped = true
+        finish(.failure(.unavailable))
         discardSession()
     }
 
@@ -102,19 +109,18 @@ public actor ClaudeCLIRefiner {
         // 使ったプロセスは捨て、次の依頼のために新しいものを起動しておく。
         // ここへ戻るまでに別の依頼が始まっていたら、そのプロセスには触らない。
         if session?.requestID == requestID { discardSession() }
-        if !stopped, pending == nil, let executable {
-            _ = try? ensureSession(executable: executable, systemPrompt: systemPrompt, model: model)
+        if !stopped {
+            Task { [weak self] in await self?.warm(systemPrompt: systemPrompt, model: model) }
         }
         return result
     }
 
     private func send(_ requestID: UUID, systemPrompt: String, userMessage: String, model: String) async {
-        let resolved = await resolveExecutable()
-        // 探している間に時間切れになっていたら何もしない
-        guard pending?.id == requestID else { return }
         do {
-            let input = try ensureSession(
-                executable: resolved.get(), systemPrompt: systemPrompt, model: model).input
+            // 準備の間に時間切れ・停止になっていたら起動も送信もしない
+            let input = try await prepareSession(systemPrompt: systemPrompt, model: model) { [self] in
+                pending?.id == requestID
+            }.input
             session?.requestID = requestID
             var payload = try ClaudeCLIProtocol.inputLine(userMessage: userMessage)
             payload.append(0x0A)
@@ -135,16 +141,44 @@ public actor ClaudeCLIRefiner {
         }
     }
 
+    /// 依頼を受けられるプロセスを用意する。待機中のものがあればそれを返し、無ければ
+    /// ログイン方式を確かめてから起動する。
+    /// この経路はサブスクリプションの利用枠を使うためのもの。CLI が API 課金のログイン
+    /// （Console）や別の提供元になっていたら書き起こしを送らない。Koe の起動中にログインし直す
+    /// こともあるので、新しいプロセスを起動するたびに確かめる（1 回 0.1 秒ほど）。
+    /// stillWanted: 待っている間に不要になっていないか（await の後で評価する）。
+    private func prepareSession(
+        systemPrompt: String, model: String, stillWanted: () -> Bool
+    ) async throws -> Session {
+        let executable = try await resolveExecutable().get()
+        if let ready = reusableSession(systemPrompt: systemPrompt, model: model) { return ready }
+        let subscribed = await Task.detached { Self.isSubscriptionLogin(executable) }.value
+        guard stillWanted() else { throw Failure.unavailable }
+        guard subscribed else {
+            KoeLog.error("Claude CLI がサブスクリプションでログインしていません")
+            throw Failure.notSubscription
+        }
+        return try ensureSession(executable: executable, systemPrompt: systemPrompt, model: model)
+    }
+
+    private func reusableSession(systemPrompt: String, model: String) -> Session? {
+        guard let session, session.systemPrompt == systemPrompt, session.model == model,
+              session.process.isRunning, session.requestID == nil else { return nil }
+        return session
+    }
+
     // MARK: - claude コマンドの確認
 
-    /// claude の場所とログイン方式の確認。シェルや CLI を起動して待つので actor の外で行い、
-    /// 結果を覚えておく（見つからない・使えないときは、しばらく探し直さない）。
+    /// claude の場所。ログインシェルを起動して待つので actor の外で探し、結果を覚えておく
+    /// （見つからないときは、しばらく探し直さない）。
     private func resolveExecutable() async -> Result<URL, Failure> {
         if let executable { return .success(executable) }
         if let failed = failedResolution, ContinuousClock.now < failed.until {
             return .failure(failed.failure)
         }
-        let task = resolution ?? Task.detached { Self.resolve() }
+        let task = resolution ?? Task.detached { () -> Result<URL, Failure> in
+            Self.locateExecutable().map { .success($0) } ?? .failure(.notFound)
+        }
         resolution = task
         let result = await task.value
         resolution = nil
@@ -159,24 +193,15 @@ public actor ClaudeCLIRefiner {
         return result
     }
 
-    private static func resolve() -> Result<URL, Failure> {
-        guard let url = locateExecutable() else { return .failure(.notFound) }
-        // この経路はサブスクリプションの利用枠を使うためのもの。CLI が API 課金のログイン
-        // （Console）や別の提供元になっていたら、書き起こしを送る前にやめる。
-        let status = run(url, arguments: ["auth", "status"], environment: environment(for: url))
-        guard let status, ClaudeCLIProtocol.isSubscriptionLogin(authStatus: status) else {
-            return .failure(.notSubscription)
-        }
-        return .success(url)
+    private static func isSubscriptionLogin(_ executable: URL) -> Bool {
+        run(executable, arguments: ["auth", "status"], environment: environment(for: executable))
+            .map(ClaudeCLIProtocol.isSubscriptionLogin(authStatus:)) ?? false
     }
 
     // MARK: - プロセス
 
     private func ensureSession(executable: URL, systemPrompt: String, model: String) throws -> Session {
-        if let session, session.systemPrompt == systemPrompt, session.model == model, session.process.isRunning,
-           session.requestID == nil {
-            return session
-        }
+        if let ready = reusableSession(systemPrompt: systemPrompt, model: model) { return ready }
         discardSession()
 
         let process = Process()
@@ -217,7 +242,10 @@ public actor ClaudeCLIRefiner {
         session = nil
         try? old.input.close()
         if old.process.isRunning { old.process.terminate() }
-        finish(.failure(.unavailable))
+        // 待機中のプロセスを差し替えただけなら、進行中の依頼（別のプロセスが担当）には触らない
+        if let requestID = old.requestID, pending?.id == requestID {
+            finish(.failure(.unavailable))
+        }
     }
 
     private func receive(_ line: String, from sessionID: UUID) {
@@ -240,15 +268,17 @@ public actor ClaudeCLIRefiner {
     }
 
     private func sessionEnded(_ sessionID: UUID) {
-        guard session?.id == sessionID else { return }
+        guard let ended = session, ended.id == sessionID else { return }
         session = nil
-        finish(.failure(.unavailable))
+        if let requestID = ended.requestID, pending?.id == requestID {
+            finish(.failure(.unavailable))
+        }
     }
 
     private func expire(_ requestID: UUID) {
         guard pending?.id == requestID else { return }
         finish(.failure(.timeout))
-        discardSession()
+        if session?.requestID == requestID { discardSession() }
     }
 
     private func finish(_ result: Result<String, Failure>) {
