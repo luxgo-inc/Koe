@@ -70,14 +70,14 @@ struct PermissionsView: View {
         axGranted = AXIsProcessTrusted()
         speechGranted = SFSpeechRecognizer.authorizationStatus() == .authorized
         if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-            AVCaptureDevice.requestAccess(for: .audio) { ok in
+            AVCaptureDevice.requestAccess(for: .audio) { @Sendable ok in
                 Task { @MainActor in micGranted = ok }
             }
         }
         if !listenGranted { _ = CGRequestListenEventAccess() }
         if !postGranted { _ = CGRequestPostEventAccess() }
         if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
-            SFSpeechRecognizer.requestAuthorization { status in
+            SFSpeechRecognizer.requestAuthorization { @Sendable status in
                 Task { @MainActor in speechGranted = status == .authorized }
             }
         }

@@ -95,6 +95,7 @@ public final class AudioRecorder: @unchecked Sendable {
     public func setPreferredInputDevice(uid: String?) {
         guard uid != preferredInputDeviceUID else { return }
         preferredInputDeviceUID = uid
+        prewarmGeneration &+= 1
         if isDelivering {
             needsResetForDeviceChange = true
         } else {
@@ -120,13 +121,20 @@ public final class AudioRecorder: @unchecked Sendable {
     private func currentSignature(
         devices: [(deviceID: AudioDeviceID, uid: String, name: String)]? = nil
     ) -> InputSignature {
-        let pinned = preferredInputDeviceUID.flatMap { uid in
-            (devices ?? Self.inputDevices()).first { $0.uid == uid }
+        Self.signature(preferredUID: preferredInputDeviceUID, devices: devices)
+    }
+
+    private static func signature(
+        preferredUID: String?,
+        devices: [(deviceID: AudioDeviceID, uid: String, name: String)]? = nil
+    ) -> InputSignature {
+        let pinned = preferredUID.flatMap { uid in
+            (devices ?? inputDevices()).first { $0.uid == uid }
         }
-        let deviceID = pinned?.deviceID ?? Self.defaultInputDeviceID
+        let deviceID = pinned?.deviceID ?? defaultInputDeviceID
         return InputSignature(
             deviceID: deviceID,
-            sampleRate: deviceID.flatMap(Self.nominalSampleRate),
+            sampleRate: deviceID.flatMap(nominalSampleRate),
             preferredPresent: pinned != nil)
     }
 
@@ -176,21 +184,35 @@ public final class AudioRecorder: @unchecked Sendable {
     private func applyPreferredDeviceIfNeeded() {
         guard !preferredDeviceApplied else { return }
         preferredDeviceApplied = true
-        isUsingPreferredDevice = false
-        let devices = preferredInputDeviceUID == nil ? [] : Self.inputDevices()
-        boundSignature = currentSignature(devices: devices)
-        guard let uid = preferredInputDeviceUID else { return }
+        let binding = Self.bind(engine, preferredUID: preferredInputDeviceUID)
+        boundSignature = binding.signature
+        isUsingPreferredDevice = binding.usingPreferred
+    }
+
+    struct InputBinding {
+        var signature: InputSignature
+        var usingPreferred: Bool
+    }
+
+    /// engine の入力に固定マイクを適用し、組んだときの指紋を返す。self の状態には触らないので
+    /// 予熱用のキューからも呼べる。
+    private static func bind(_ engine: AVAudioEngine, preferredUID: String?) -> InputBinding {
+        let devices = preferredUID == nil ? [] : inputDevices()
+        var binding = InputBinding(
+            signature: signature(preferredUID: preferredUID, devices: devices), usingPreferred: false)
+        guard let uid = preferredUID else { return binding }
         guard let deviceID = devices.first(where: { $0.uid == uid })?.deviceID else {
             KoeLog.info("固定マイク(\(uid))が未接続のためデフォルト入力を使う")
-            return
+            return binding
         }
-        guard let unit = engine.inputNode.audioUnit else { return }
+        guard let unit = engine.inputNode.audioUnit else { return binding }
         var id = deviceID
         let status = AudioUnitSetProperty(
             unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
             &id, UInt32(MemoryLayout<AudioDeviceID>.size))
-        isUsingPreferredDevice = status == noErr
+        binding.usingPreferred = status == noErr
         if status != noErr { KoeLog.error("固定マイクの適用に失敗: OSStatus \(status)") }
+        return binding
     }
 
     /// 接続中の入力デバイス一覧（設定画面の選択肢用）。
@@ -322,6 +344,63 @@ public final class AudioRecorder: @unchecked Sendable {
         }
     }
 
+    /// prewarm() と同じことを、新しい engine を専用キューで組んで行い、終わったらメインで差し替える。
+    /// inputNode の初回アクセスは coreaudiod への同期 IPC で、入力デバイスの切り替え直後などに
+    /// CoreAudio 内部で戻ってこなくなることがある（2026-12-03、Studio Display マイクへの切り替え直後に
+    /// メインスレッドが GetHWFormat で 1 時間以上固まり、メニューもホットキーも効かなくなった）。
+    /// 予熱は速くするためだけの処理なので、メインスレッドを賭けない。
+    /// 差し替えるのは、依頼後に録音開始・作り直し・マイク指定の変更が無く、engine が止まっているときだけ。
+    /// 一定時間で終わらなければログに残す（その場合、次の録音開始時にメインで作り直す）。
+    /// メイン（呼び出し側の MainActor）から呼ぶこと。
+    public func prewarmInBackground() {
+        prewarmGeneration &+= 1
+        let generation = prewarmGeneration
+        #if os(macOS)
+        let preferredUID = preferredInputDeviceUID
+        #endif
+        Self.prewarmQueue.async { [weak self] in
+            let candidate = AVAudioEngine()
+            #if os(macOS)
+            let binding = Self.bind(candidate, preferredUID: preferredUID)
+            #endif
+            _ = candidate.inputNode.outputFormat(forBus: 0)
+            do {
+                try KoeObjCException.catching { candidate.prepare() }
+            } catch {
+                KoeLog.error("AudioRecorder.prewarmInBackground: prepare が例外: \(error.localizedDescription)")
+            }
+            let box = UncheckedBox(candidate)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.prewarmCompletedGeneration = max(self.prewarmCompletedGeneration, generation)
+                guard generation == self.prewarmGeneration, !self.isDelivering, self.observer == nil,
+                      !self.engine.isRunning else { return }
+                self.engine = box.value
+                #if os(macOS)
+                self.preferredDeviceApplied = true
+                self.needsResetForDeviceChange = false
+                self.boundSignature = binding.signature
+                self.isUsingPreferredDevice = binding.usingPreferred
+                #endif
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.prewarmStallTimeout) { [weak self] in
+            guard let self, self.prewarmCompletedGeneration < generation else { return }
+            KoeLog.error("入力デバイスの予熱が \(Int(Self.prewarmStallTimeout))秒以上終わりません（CoreAudio が応答しない）。入力デバイスの抜き差しか Koe の再起動で直ることがあります")
+        }
+    }
+
+    private static let prewarmQueue = DispatchQueue(label: "jp.luxgo.koe.audio-prewarm", qos: .utility)
+    private static let prewarmStallTimeout: TimeInterval = 10
+    /// engine に触る操作（作り直し・録音開始・マイク指定の変更）のたびに進め、
+    /// それより前に依頼された予熱の結果を捨てる。
+    private var prewarmGeneration = 0
+    private var prewarmCompletedGeneration = 0
+    private struct UncheckedBox<T>: @unchecked Sendable {
+        let value: T
+        init(_ value: T) { self.value = value }
+    }
+
     /// engine を完全に停止して新しいインスタンスに作り直す。
     /// AVAudioEngine は inputNode のフォーマットをキャッシュするため、入力デバイスが
     /// 替わった後（とくにサンプルレートが違うデバイス: AirPods 等）も古い値を返し続け、
@@ -329,6 +408,7 @@ public final class AudioRecorder: @unchecked Sendable {
     /// NSException になる（2026-10-16/18 のクラッシュ原因）。デバイス変更時はこれを呼ぶ。
     public func reset() {
         stop()
+        prewarmGeneration &+= 1
         engine = AVAudioEngine()
         #if os(macOS)
         preferredDeviceApplied = false
@@ -343,6 +423,7 @@ public final class AudioRecorder: @unchecked Sendable {
     /// HAL の状態を変えず、次の通知を呼び込まない）。
     public func discardEngine() {
         stop()
+        prewarmGeneration &+= 1
         needsResetForDeviceChange = true
     }
     #endif
@@ -356,6 +437,7 @@ public final class AudioRecorder: @unchecked Sendable {
         #if os(macOS)
         if needsResetForDeviceChange { reset() }
         #endif
+        prewarmGeneration &+= 1
         setDelivering(true)
         if engine.isRunning, observer != nil { return inputFormat }
         // 中途半端な状態（tap や observer だけ残っている）なら畳んでから張り直す
@@ -402,6 +484,7 @@ public final class AudioRecorder: @unchecked Sendable {
                 self.onLevel?(Self.rmsLevel(buffer))
             }
         }
+        tapInstalled = true
         observer = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
         ) { [weak self] _ in
@@ -415,6 +498,7 @@ public final class AudioRecorder: @unchecked Sendable {
             if let startError { throw startError }
         } catch {
             try? KoeObjCException.catching { input.removeTap(onBus: 0) }
+            tapInstalled = false
             if let observer { NotificationCenter.default.removeObserver(observer) }
             observer = nil
             throw error
@@ -434,16 +518,23 @@ public final class AudioRecorder: @unchecked Sendable {
     public func stop() {
         setDelivering(false)
         do {
+            // タップを張っていない engine の inputNode に触ると、それだけで HAL の初期化
+            // （coreaudiod への同期 IPC）が走るため、張ったときだけ外す。
+            let removeTap = tapInstalled
             try KoeObjCException.catching {
-                self.engine.inputNode.removeTap(onBus: 0)
+                if removeTap { self.engine.inputNode.removeTap(onBus: 0) }
                 self.engine.stop()
             }
         } catch {
             KoeLog.error("AudioRecorder.stop: 例外: \(error.localizedDescription)")
         }
+        tapInstalled = false
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
     }
+
+    /// いまの engine の inputNode にタップを張っているか。
+    private var tapInstalled = false
 
     /// キープアライブ中かどうか（engine は回っているが配送は止まっている）。
     public var isKeptAlive: Bool { engine.isRunning && !isDelivering }
