@@ -6,11 +6,10 @@ import KoeCore
 ///
 /// 毎回 `claude -p` を起動すると 1 回 10 秒前後かかる（ほとんどが CLI の起動時間）。
 /// 起動したままのプロセスへ JSON 行で送れば 1〜2 秒で返る（2026-12-04 実測）。
+/// - 1 プロセスが受ける依頼は 1 回だけ。同じプロセスに続けて送ると前の書き起こしが会話の
+///   文脈に残り、別の文書・別の相手向けの整形に混ざり得るため、依頼が終わるたびに捨てて
+///   次のプロセスを起動しておく（起動は次の録音の間に済む）。
 /// - システムプロンプトは起動時に決まるので、変わったらプロセスを作り直す。
-/// - 同じプロセスでは過去のやり取りが文脈に積み上がる。遅くなり、前の書き起こしが次の整形に
-///   影響するため、一定回数ごとに作り直す。
-/// - 応答が時間内に返らなかったプロセスは捨てる（遅れて届いた応答を次の依頼の結果と
-///   取り違えないため）。
 public actor ClaudeCLIRefiner {
     public static let shared = ClaudeCLIRefiner()
 
@@ -42,7 +41,8 @@ public actor ClaudeCLIRefiner {
         let model: String
         let process: Process
         let input: FileHandle
-        var turns = 0
+        /// 依頼を送ったか（送ったプロセスは使い回さない）
+        var used = false
     }
 
     private struct Pending {
@@ -53,9 +53,6 @@ public actor ClaudeCLIRefiner {
     private var session: Session?
     private var pending: Pending?
     private var executable: URL?
-    /// 1 プロセスで受ける依頼の上限。超えたら作り直す。
-    private static let maxTurnsPerSession = 8
-
     public init() {
         // 終了済みのプロセスへ書いたとき、SIGPIPE でアプリごと落ちないようにする
         // （無視すると書き込みは EPIPE のエラーになり、呼び出し側で扱える）。
@@ -78,29 +75,40 @@ public actor ClaudeCLIRefiner {
         systemPrompt: String, userMessage: String, model: String, timeout: Duration
     ) async -> Result<String, Failure> {
         guard pending == nil else { return .failure(.busy) }
-        let active: Session
+        let input: FileHandle
+        var line: Data
         do {
-            active = try ensureSession(systemPrompt: systemPrompt, model: model)
-            var line = try ClaudeCLIProtocol.inputLine(userMessage: userMessage)
+            input = try ensureSession(systemPrompt: systemPrompt, model: model).input
+            line = try ClaudeCLIProtocol.inputLine(userMessage: userMessage)
             line.append(0x0A)
-            try active.input.write(contentsOf: line)
         } catch let failure as Failure {
             return .failure(failure)
         } catch {
-            KoeLog.error("Claude CLI への送信に失敗: \(error.localizedDescription)")
-            discardSession()
             return .failure(.unavailable)
         }
+        session?.used = true
         let requestID = UUID()
+        let payload = line
         let result = await withCheckedContinuation { continuation in
             pending = Pending(id: requestID, continuation: continuation)
+            // 時間切れの計時は送信より前に始める。長い入力（会議の全文）はパイプの容量を超え、
+            // CLI が読まなければ書き込みが止まる。書き込みは actor の外で行い、時間切れで
+            // プロセスを止めれば書き込みもエラーで抜ける。
             Task { [weak self] in
                 try? await Task.sleep(for: timeout)
                 await self?.expire(requestID)
             }
+            Task.detached { [weak self] in
+                do {
+                    try input.write(contentsOf: payload)
+                } catch {
+                    await self?.sendFailed(requestID, error: error)
+                }
+            }
         }
-        if result == .failure(.timeout) || result == .failure(.cliError) {
-            // 同じ設定で作り直しておく（次の依頼が起動を待たないように）
+        // 使ったプロセスは捨て、次の依頼のために新しいものを起動しておく
+        discardSession()
+        if result != .failure(.notFound) {
             _ = try? ensureSession(systemPrompt: systemPrompt, model: model)
         }
         return result
@@ -110,7 +118,7 @@ public actor ClaudeCLIRefiner {
 
     private func ensureSession(systemPrompt: String, model: String) throws -> Session {
         if let session, session.systemPrompt == systemPrompt, session.model == model, session.process.isRunning,
-           session.turns < Self.maxTurnsPerSession {
+           !session.used {
             return session
         }
         discardSession()
@@ -163,19 +171,19 @@ public actor ClaudeCLIRefiner {
     private func receive(_ line: String, from sessionID: UUID) {
         guard session?.id == sessionID,
               case .result(let text, let isError)? = ClaudeCLIProtocol.parseEvent(line: line) else { return }
-        session?.turns += 1
         if isError {
             // text は CLI のエラー文（「ログインしてください」等）で、書き起こしは含まない
             KoeLog.error("Claude CLI がエラーを返しました: \(text.prefix(200))")
             finish(.failure(.cliError))
-            discardSession()
         } else {
             finish(.success(text))
-            // 上限に達したら、次の依頼が来る前に作り直しておく
-            if let current = session, current.turns >= Self.maxTurnsPerSession {
-                _ = try? ensureSession(systemPrompt: current.systemPrompt, model: current.model)
-            }
         }
+    }
+
+    private func sendFailed(_ requestID: UUID, error: Error) {
+        guard pending?.id == requestID else { return }
+        KoeLog.error("Claude CLI への送信に失敗: \(error.localizedDescription)")
+        finish(.failure(.unavailable))
     }
 
     private func sessionEnded(_ sessionID: UUID) {
@@ -211,7 +219,8 @@ public actor ClaudeCLIRefiner {
         if let found = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) {
             return found
         }
-        guard let path = askLoginShell(), FileManager.default.isExecutableFile(atPath: path) else { return nil }
+        guard let path = askLoginShell(interactive: false) ?? askLoginShell(interactive: true),
+              FileManager.default.isExecutableFile(atPath: path) else { return nil }
         // バージョン管理ツールがシェルごとに作る一時的なリンク（シェルを閉じると消える）を
         // 掴まないよう、ディレクトリは実体へ解決する。ファイル名は解決しない
         // （Node 製の CLI は同じディレクトリの node を使うため、bin の場所を保つ）。
@@ -220,11 +229,13 @@ public actor ClaudeCLIRefiner {
         return directory.appendingPathComponent(url.lastPathComponent)
     }
 
-    private static func askLoginShell() -> String? {
+    /// interactive: 対話シェル用の設定（.zshrc など）でだけ PATH を足している環境向け。
+    /// ログインシェルで見つからなかったときに試す。
+    private static func askLoginShell(interactive: Bool) -> String? {
         let shell = getpwuid(getuid()).flatMap { $0.pointee.pw_shell }.map { String(cString: $0) } ?? "/bin/zsh"
         let process = Process()
         process.executableURL = URL(fileURLWithPath: shell)
-        process.arguments = ["-l", "-c", "command -v claude"]
+        process.arguments = (interactive ? ["-l", "-i"] : ["-l"]) + ["-c", "command -v claude"]
         let output = Pipe()
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
@@ -245,16 +256,19 @@ public actor ClaudeCLIRefiner {
     }
 
     private static func environment(for executable: URL) -> [String: String] {
-        var environment = ProcessInfo.processInfo.environment
+        // 親の環境は引き継がず、必要なものだけ渡す。この経路はサブスクリプションの利用枠を
+        // 使うためのもので、API キーや別の提供元（Bedrock / Vertex 等）・接続先を指す変数が
+        // 環境にあると、CLI がそちらへ書き起こしを送って従量課金になるため。
+        let inherited = ProcessInfo.processInfo.environment
+        var environment: [String: String] = [:]
+        for name in ["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"] {
+            environment[name] = inherited[name]
+        }
         let directory = executable.deletingLastPathComponent().path
         environment["PATH"] = [directory, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
             .joined(separator: ":")
         // 整形に考え込む時間は要らない（応答が遅くなる）
         environment["MAX_THINKING_TOKENS"] = "0"
-        // この経路はサブスクリプションの利用枠を使うためのもの。API キーが環境にあると
-        // CLI がそちら（従量課金）を使うので渡さない。
-        environment["ANTHROPIC_API_KEY"] = nil
-        environment["ANTHROPIC_AUTH_TOKEN"] = nil
         return environment
     }
 
