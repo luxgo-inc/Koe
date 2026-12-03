@@ -63,4 +63,22 @@ import Testing
         #expect(store.presets.count == 1)
         #expect(store.selected.id == store.presets[0].id)  // 選択が消えたら先頭へ
     }
+
+    @Test func 以前の既定のままのプリセットだけ現在の既定へ置き換える() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("koe-presets-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let untouched = PromptPreset(
+            name: "AIエージェント用", instruction: RefinementPromptBuilder.previousDefaultInstructions[0])
+        let edited = PromptPreset(
+            name: "自分用", instruction: RefinementPromptBuilder.previousDefaultInstructions[0] + "\n- 敬体にする")
+        try JSONEncoder().encode([untouched, edited]).write(to: url)
+
+        let store = PromptPresetStore.load(from: url, legacyCustomInstruction: nil, storedSelectedID: nil)
+        #expect(store.presets[0].id == untouched.id)
+        #expect(store.presets[0].instruction == RefinementPromptBuilder.defaultInstruction)
+        #expect(store.presets[1] == edited)
+        #expect(RefinementPromptBuilder.defaultInstruction.contains("推測で別の語に置き換えたり削ったりしない"))
+        #expect(!RefinementPromptBuilder.previousDefaultInstructions.contains(RefinementPromptBuilder.defaultInstruction))
+    }
 }

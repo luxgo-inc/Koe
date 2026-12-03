@@ -8,6 +8,8 @@ struct SettingsView: View {
     @Bindable var controller: RecordingController
     @State private var apiKey: String = KeychainStore.loadAPIKey() ?? ""
     @State private var modelID: String = AppSettings().modelID
+    @State private var claudeCLIModel: String = AppSettings().claudeCLIModel
+    @State private var refinementBackend: AppSettings.RefinementBackend = AppSettings().refinementBackend
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var rules: [EditableRule] = ReplacementDictionary
         .load(from: RecordingController.replacementsURL).rules.map(EditableRule.init)
@@ -175,14 +177,37 @@ struct SettingsView: View {
             Section("AI整形") {
                 Toggle("AI整形を有効にする", isOn: Binding(
                     get: { controller.settings.aiRefinementEnabled },
-                    set: { controller.settings.aiRefinementEnabled = $0 }))
-                SecureField("Anthropic API キー", text: $apiKey)
-                    .onSubmit { KeychainStore.saveAPIKey(apiKey) }
-                Button("APIキーを保存") { KeychainStore.saveAPIKey(apiKey) }
-                TextField("モデルID", text: $modelID)
-                    .onSubmit {
-                        controller.settings.modelID = modelID
-                    }
+                    set: {
+                        controller.settings.aiRefinementEnabled = $0
+                        controller.prewarmRefinement()
+                    }))
+                Picker("経路", selection: $refinementBackend) {
+                    Text("Anthropic API（API キー・従量課金）").tag(AppSettings.RefinementBackend.api)
+                    Text("Claude Code（サブスクリプションの利用枠）").tag(AppSettings.RefinementBackend.claudeCLI)
+                }
+                .onChange(of: refinementBackend) { _, newValue in
+                    controller.settings.refinementBackend = newValue
+                    controller.prewarmRefinement()
+                }
+                switch refinementBackend {
+                case .api:
+                    SecureField("Anthropic API キー", text: $apiKey)
+                        .onSubmit { KeychainStore.saveAPIKey(apiKey) }
+                    Button("APIキーを保存") { KeychainStore.saveAPIKey(apiKey) }
+                    TextField("モデルID", text: $modelID)
+                        .onSubmit {
+                            controller.settings.modelID = modelID
+                        }
+                case .claudeCLI:
+                    TextField("モデル（haiku / sonnet など）", text: $claudeCLIModel)
+                        .onSubmit {
+                            controller.settings.claudeCLIModel = claudeCLIModel
+                            controller.prewarmRefinement()
+                        }
+                    Text("このMacにインストール済みでログイン済みの claude コマンドを使います。API キーは使いません。Koe の起動中は claude のプロセスが1つ常駐します。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             Section("プリセット") {
                 if let store = presetStore {

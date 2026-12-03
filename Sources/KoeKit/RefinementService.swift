@@ -1,7 +1,8 @@
 import Foundation
 import KoeCore
 
-/// Claude Messages API での整形。wall-clock 6秒タイムアウト、全異常系は fallback。
+/// Claude での整形。経路は Messages API（API キー）か、Claude Code の CLI（macOS のみ）。
+/// wall-clock 6秒タイムアウト、全異常系は fallback。
 /// 3秒だとイベント会場の Wi-Fi / テザリングで超えやすく、素のまま挿入になりがちだったため延長。
 public struct RefinementService: Sendable {
     public let timeout: Duration
@@ -36,8 +37,14 @@ public struct RefinementService: Sendable {
     /// 第2戻り値はフォールバック理由（正常時 nil、通知表示用）。
     /// glossary: 正しい表記に寄せたい固有名詞（設定の用語リスト）。
     public func refine(
-        _ transcript: String, modelID: String, instruction: String, glossary: [String] = []
+        _ transcript: String, modelID: String, instruction: String, glossary: [String] = [],
+        backend: AppSettings.RefinementBackend = .api
     ) async -> (String, String?) {
+        #if os(macOS)
+        if backend == .claudeCLI {
+            return await refineViaClaudeCLI(transcript, instruction: instruction, glossary: glossary)
+        }
+        #endif
         guard let apiKey = KeychainStore.loadAPIKey(), !apiKey.isEmpty else {
             return (transcript, "api_key_missing")
         }
@@ -66,6 +73,30 @@ public struct RefinementService: Sendable {
             return (transcript, "network_error")
         }
     }
+
+    #if os(macOS)
+    /// CLI は API 直叩きより 1 回あたりが遅い（実測 1〜4 秒）ので、待ち時間の下限を設ける。
+    private static let minimumCLITimeout: Duration = .seconds(10)
+
+    private func refineViaClaudeCLI(
+        _ transcript: String, instruction: String, glossary: [String]
+    ) async -> (String, String?) {
+        let result = await ClaudeCLIRefiner.shared.refine(
+            systemPrompt: RefinementPromptBuilder.systemPrompt(instruction: instruction, glossary: glossary),
+            userMessage: RefinementPromptBuilder.buildUserMessage(transcript: transcript),
+            model: AppSettings().claudeCLIModel,
+            timeout: max(timeout, Self.minimumCLITimeout))
+        switch result {
+        case .success(let text):
+            switch RefinementResponseParser.validate(text: text, original: transcript) {
+            case .refined(let refined): return (refined, nil)
+            case .fallback(let reason): return (transcript, reason)
+            }
+        case .failure(let failure):
+            return (transcript, failure.reason)
+        }
+    }
+    #endif
 
     private func request(
         transcript: String, apiKey: String, modelID: String, instruction: String, glossary: [String]

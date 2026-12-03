@@ -164,6 +164,7 @@ final class RecordingController {
         // 未許可の状態で触ると TCC プロンプトが不意に出るため、許可済みのときだけ。
         recorder.setPreferredInputDevice(uid: settings.inputDeviceUID)
         engine.setContextualStrings(settings.recognitionHints)
+        prewarmRefinement()
         if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
             recorder.prewarmInBackground()
         }
@@ -304,7 +305,7 @@ final class RecordingController {
         // イヤホンを挿しただけで Studio Display マイク → 3.5mm ジャックの「外部マイク」へ
         // 静かに切り替わり、認識精度が落ちる事故が起きたため（2026-09-04 調査）、
         // HUD に常時表示し、前回セッションからデバイスが変わったときは一度だけ通知する。
-        if effectiveRefine { RefinementService.preconnect() }
+        if effectiveRefine { prewarmRefinement() }
 
         let deviceStatus = recorder.inputDeviceStatus()
         if deviceStatus.preferredMissing {
@@ -724,6 +725,27 @@ final class RecordingController {
         }
     }
 
+    /// AI整形の待ち時間を縮める準備。API なら接続を張っておき、Claude Code の CLI なら
+    /// プロセスを起動しておく（起動に数秒かかるため、整形の依頼より前に済ませる）。
+    /// 起動時・録音開始時・設定変更時に呼ぶ。CLI を使わない設定になっていたら、
+    /// 待機中のプロセスを止める。
+    func prewarmRefinement() {
+        guard settings.aiRefinementEnabled else {
+            Task { await ClaudeCLIRefiner.shared.shutdown() }
+            return
+        }
+        switch settings.refinementBackend {
+        case .api:
+            Task { await ClaudeCLIRefiner.shared.shutdown() }
+            RefinementService.preconnect()
+        case .claudeCLI:
+            let systemPrompt = RefinementPromptBuilder.systemPrompt(
+                instruction: loadPresetStore().selected.instruction, glossary: settings.recognitionHints)
+            let model = settings.claudeCLIModel
+            Task { await ClaudeCLIRefiner.shared.prewarm(systemPrompt: systemPrompt, model: model) }
+        }
+    }
+
     private func beginRefining() {
         hud.showRefining()
         let instruction = loadPresetStore().selected.instruction
@@ -733,7 +755,8 @@ final class RecordingController {
         Task {
             let began = ContinuousClock.now
             let (text, fallbackReason) = await refinement.refine(
-                pendingTranscript, modelID: modelID, instruction: instruction, glossary: glossary)
+                pendingTranscript, modelID: modelID, instruction: instruction, glossary: glossary,
+                backend: settings.refinementBackend)
             let elapsed = ContinuousClock.now - began
             KoeLog.info("AI整形: \(fallbackReason.map { "fallback=\($0)" } ?? "ok") "
                 + "\(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000)ms "

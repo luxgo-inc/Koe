@@ -30,6 +30,31 @@ public struct AppSettings: Sendable {
         nonmutating set { defaults.set(newValue, forKey: "meetingAudioSaveEnabled") }
     }
 
+    /// AI整形の経路。
+    public enum RefinementBackend: String, Sendable, CaseIterable {
+        /// Anthropic API（API キー。従量課金）
+        case api
+        /// Claude Code の CLI（サブスクリプションの利用枠。macOS のみ）
+        case claudeCLI
+    }
+
+    public var refinementBackend: RefinementBackend {
+        get { defaults.string(forKey: "refinementBackend").flatMap(RefinementBackend.init) ?? .api }
+        nonmutating set { defaults.set(newValue.rawValue, forKey: "refinementBackend") }
+    }
+
+    /// Claude Code の CLI に渡すモデル名の既定（エイリアス）。速さを優先して haiku。
+    public static let defaultClaudeCLIModel = "haiku"
+
+    /// Claude Code の CLI に渡すモデル名（haiku / sonnet など。空なら既定）。
+    public var claudeCLIModel: String {
+        get {
+            let stored = defaults.string(forKey: "claudeCLIModel")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return stored.isEmpty ? Self.defaultClaudeCLIModel : stored
+        }
+        nonmutating set { defaults.set(newValue, forKey: "claudeCLIModel") }
+    }
+
     public var modelID: String {
         get { defaults.string(forKey: "modelID") ?? "claude-haiku-4-5-20251001" }
         nonmutating set { defaults.set(newValue, forKey: "modelID") }

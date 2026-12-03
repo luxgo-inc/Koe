@@ -26,6 +26,12 @@ public enum RefinementResponseParser {
             .compactMap(\.text)
             .joined()
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        return validate(text: text, original: original)
+    }
+
+    /// 整形結果の検証（空・大幅改変）。API 以外の経路でも同じ基準で弾くために切り出している。
+    public static func validate(text rawText: String, original: String) -> RefinementOutcome {
+        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
             return .fallback(reason: "empty")
         }
