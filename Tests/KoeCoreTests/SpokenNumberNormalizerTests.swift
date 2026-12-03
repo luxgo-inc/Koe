@@ -12,6 +12,8 @@ import Testing
         ("2十6", "26"),
         ("2十代", "20代"),
         ("二十6", "26"),
+        ("100二十六", "126"),
+        ("2十三個", "23個"),
     ])
     func 算用数字と漢数字が混ざった数を戻す(input: String, expected: String) {
         #expect(SpokenNumberNormalizer.normalize(input) == expected)
@@ -26,6 +28,8 @@ import Testing
 
     @Test(arguments: [
         "二十",
+        "二十六",
+        "三百二十六",
         "二十 6個",
         "三百二十6",
         "十6",

@@ -7,12 +7,12 @@ import Foundation
 /// 混ざり方が決まっているものだけを直し、漢数字だけの表記（「二十」「三百二十」）や
 /// 算用数字だけの表記には触らない。
 public enum SpokenNumberNormalizer {
-    // 1: 百の位（100〜900）  2: 十の位の数字  3: 一の位（前に空白が入ることがある）
+    // 1: 百の位（100〜900）  2: 十の位の数字  3: 一の位（算用数字は前に空白が入ることがある）
     private static let pattern = try! NSRegularExpression(
-        pattern: "(?<![0-9一二三四五六七八九十百千万])([1-9]00)?([二三四五六七八九2-9])?十( ?[1-9])?(?![0-9十百千万数])")
+        pattern: "(?<![0-9一二三四五六七八九十百千万])([1-9]00)?([二三四五六七八九2-9])?十( ?[1-9]|[一二三四五六七八九])?(?![0-9一二三四五六七八九十百千万数])")
 
     private static let kanjiDigits: [Character: Int] = [
-        "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+        "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
     ]
 
     public static func normalize(_ text: String) -> String {
@@ -44,8 +44,8 @@ public enum SpokenNumberNormalizer {
             // 「十6」のように十の位の数字が無いものは、別の語の一部かもしれないので触らない
             guard tens != nil else { return nil }
             if !tensIsArabic {
-                // 「二十」「二十 6個」は普通の表記。「二十6」だけを崩れとみなす
-                guard ones != nil, !onesHasSpace else { return nil }
+                // 「二十」「二十六」「二十 6個」は普通の表記。「二十6」だけを崩れとみなす
+                guard let ones, !onesHasSpace, ones.first?.isASCII == true else { return nil }
             }
         }
         let tensDigit: Int
@@ -55,7 +55,7 @@ public enum SpokenNumberNormalizer {
         } else {
             tensDigit = 1
         }
-        let onesDigit = ones?.last?.wholeNumberValue ?? 0
+        let onesDigit = ones?.last.flatMap { kanjiDigits[$0] ?? $0.wholeNumberValue } ?? 0
         return (hundreds.flatMap(Int.init) ?? 0) + tensDigit * 10 + onesDigit
     }
 }
